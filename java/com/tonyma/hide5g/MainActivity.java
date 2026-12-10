@@ -695,7 +695,7 @@ public class MainActivity extends Activity {
         card.addView(divider());
 
         card.addView(switchRow("连 Wi-Fi 隐藏信号",
-                "连接WiFi时不显示移动数据图标",
+                "需重启系统界面",
                 hideMobileOnWifi, new OnIconToggle() {
                     @Override
                     public void onToggle(boolean on) {
