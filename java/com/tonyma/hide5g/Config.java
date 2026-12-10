@@ -104,6 +104,8 @@ public final class Config {
     public static final String KEY_MARGIN_R = "margin_r_tenth";
     /** 只显示上网卡（默认数据卡）的信号，隐藏其它卡的信号图标。 */
     public static final String KEY_DATA_SIM_ONLY = "data_sim_only";
+    /** 连上 Wi-Fi 后隐藏移动数据（手机信号）图标，断开 Wi-Fi 自动恢复。 */
+    public static final String KEY_HIDE_MOBILE_ON_WIFI = "hide_mobile_on_wifi";
     /** 双卡信号样式：-1 不干预、0 独立、1 合并；只在广播里下发。 */
     public static final String KEY_SIM_STYLE = "sim_style";
 

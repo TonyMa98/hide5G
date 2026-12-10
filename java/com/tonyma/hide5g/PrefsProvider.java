@@ -53,7 +53,9 @@ public class PrefsProvider extends ContentProvider {
             // 37：移动信号左右微调（方案 A 纯平移，只动移动信号）
             "mobile_nudge",
             // 38：移动信号左边距扩展（扩画布往左，纯 padding 不跳）
-            "mobile_lpad"
+            "mobile_lpad",
+            // 39：连上 Wi-Fi 后隐藏移动数据（手机信号）图标
+            "hide_mobile_on_wifi"
     };
 
     @Override
@@ -105,7 +107,8 @@ public class PrefsProvider extends ContentProvider {
                 sp.getInt(Config.KEY_BATTERY_ICON_WL, Config.ICON_EDGE_DEF),
                 sp.getInt(Config.KEY_WIFI_NUDGE, Config.ICON_EDGE_DEF),
                 sp.getInt(Config.KEY_MOBILE_NUDGE, Config.ICON_EDGE_DEF),
-                sp.getInt(Config.KEY_MOBILE_LPAD, Config.ICON_EDGE_DEF)
+                sp.getInt(Config.KEY_MOBILE_LPAD, Config.ICON_EDGE_DEF),
+                sp.getBoolean(Config.KEY_HIDE_MOBILE_ON_WIFI, false) ? 1 : 0
         });
         return c;
     }

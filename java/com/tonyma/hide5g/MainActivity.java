@@ -112,6 +112,8 @@ public class MainActivity extends Activity {
     private int marginR;
     /** 只显示上网卡信号。 */
     private boolean dataSimOnly;
+    /** 连上 Wi-Fi 后隐藏移动数据（手机信号）图标。 */
+    private boolean hideMobileOnWifi;
     /** 双卡信号是否合并（= 系统设置 signal_icon_display_mode 的值）。 */
     private boolean simMerged = true;
     /** 待下发的双卡样式：-1 = 这轮不动系统设置。 */
@@ -184,6 +186,7 @@ public class MainActivity extends Activity {
                 .putInt(Config.KEY_MARGIN, margin)
                 .putInt(Config.KEY_MARGIN_R, marginR)
                 .putBoolean(Config.KEY_DATA_SIM_ONLY, dataSimOnly)
+                .putBoolean(Config.KEY_HIDE_MOBILE_ON_WIFI, hideMobileOnWifi)
                 .commit();
     }
 
@@ -235,6 +238,7 @@ public class MainActivity extends Activity {
         margin = sp.getInt(Config.KEY_MARGIN, Config.MARGIN_DEF);
         marginR = sp.getInt(Config.KEY_MARGIN_R, Config.MARGIN_DEF);
         dataSimOnly = sp.getBoolean(Config.KEY_DATA_SIM_ONLY, false);
+        hideMobileOnWifi = sp.getBoolean(Config.KEY_HIDE_MOBILE_ON_WIFI, false);
         // 合并/独立是系统设置里的真实状态，直接读，不在自己这边另存一份
         try {
             simMerged = android.provider.Settings.System.getInt(getContentResolver(),
@@ -685,6 +689,18 @@ public class MainActivity extends Activity {
                     public void onToggle(boolean on) {
                         hideDataArrow = on;
                         sp.edit().putBoolean(Config.KEY_HIDE_DATA_ARROW, on).apply();
+                        push(false);
+                    }
+                }));
+        card.addView(divider());
+
+        card.addView(switchRow("连 Wi-Fi 隐藏信号",
+                "连接WiFi时不显示移动数据图标",
+                hideMobileOnWifi, new OnIconToggle() {
+                    @Override
+                    public void onToggle(boolean on) {
+                        hideMobileOnWifi = on;
+                        sp.edit().putBoolean(Config.KEY_HIDE_MOBILE_ON_WIFI, on).commit();
                         push(false);
                     }
                 }));
@@ -1372,6 +1388,7 @@ public class MainActivity extends Activity {
         hideWifiArrow = false;
         hideDataArrow = false;
         hideWifiStd = false;
+        hideMobileOnWifi = false;
         batteryTextPercent = Config.BTEXT_DEF;
         batteryTextY = Config.BTEXT_Y_DEF;
         debugOverlay = false;
@@ -1405,6 +1422,7 @@ public class MainActivity extends Activity {
                 .putBoolean(Config.KEY_HIDE_WIFI_ARROW, false)
                 .putBoolean(Config.KEY_HIDE_DATA_ARROW, false)
                 .putBoolean(Config.KEY_HIDE_WIFI_STD, false)
+                .putBoolean(Config.KEY_HIDE_MOBILE_ON_WIFI, false)
                 .putInt(Config.KEY_BATTERY_TEXT, Config.BTEXT_DEF)
                 .putInt(Config.KEY_BATTERY_TEXT_Y, Config.BTEXT_Y_DEF)
                 .putBoolean(Config.KEY_DEBUG_OVERLAY, false)
@@ -1464,6 +1482,7 @@ public class MainActivity extends Activity {
         i.putExtra(Config.KEY_MARGIN, margin);
         i.putExtra(Config.KEY_MARGIN_R, marginR);
         i.putExtra(Config.KEY_DATA_SIM_ONLY, dataSimOnly);
+        i.putExtra(Config.KEY_HIDE_MOBILE_ON_WIFI, hideMobileOnWifi);
         // 只有刚拨过「双卡信号合并」才带这个值；平时发 -1 = 不干预系统设置
         i.putExtra(Config.KEY_SIM_STYLE, simStyleSent);
         simStyleSent = Config.SIM_STYLE_NONE;

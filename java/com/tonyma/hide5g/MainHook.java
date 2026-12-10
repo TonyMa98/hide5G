@@ -115,6 +115,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile int marginRTenth = Config.MARGIN_DEF;
     /** 只显示上网卡信号。 */
     private static volatile boolean dataSimOnly = false;
+    /** 连上 Wi-Fi 后隐藏移动数据（手机信号）图标。 */
+    private static volatile boolean hideMobileOnWifi = false;
     /** 双卡信号样式：-1 不干预，0 独立，1 合并。 */
     private static volatile int simStyle = Config.SIM_STYLE_NONE;
 
@@ -231,6 +233,16 @@ public class MainHook implements IXposedHookLoadPackage {
                                     ICON_VIEWS.put(v, Boolean.TRUE);
                                     applySiblingOffset(v);
                                     applyIconWidth(v);
+                                }
+                                // 一挂上窗口就登记 + 立刻按当前阶段处理，别等到这次布局，
+                                // 更别等到 120ms 之后的心跳 —— 否则控制中心展开动画里
+                                // 会有一帧把我们藏起来的信号图标画出来，正好压在 NFC 上。
+                                if (cn.contains("WifiView")) {
+                                    WIFI_VIEWS.add(v);
+                                    applySwap(v, true, false, false);
+                                } else if (cn.contains("MobileView")) {
+                                    MOBILE_VIEWS.add(v);
+                                    applySwap(v, false, true, false);
                                 }
                             } catch (Throwable ignored) {
                                 // ignore
@@ -1006,6 +1018,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                     || !(param.args[0] instanceof Float)) {
                                 return;
                             }
+                            panelFrac = ((Float) param.args[0]).floatValue();
                             Object type = param.args[4];
                             String origin = String.valueOf(param.args[3]);
                             // 诊断打点：只在一次下拉的「起手」帧打，区分左边=通知中心、
@@ -1984,6 +1997,11 @@ public class MainHook implements IXposedHookLoadPackage {
                                 ICON_BASE_TX.put(v, sys);
                                 String pcn = v.getClass().getName();
                                 String pslot = slotOf(v);
+                                if (isWifiView(pcn, pslot)) {
+                                    WIFI_VIEWS.add(v);
+                                } else if (isMobileView(pcn, pslot)) {
+                                    MOBILE_VIEWS.add(v);
+                                }
                                 if ((isWifiView(pcn, pslot) || isMobileView(pcn, pslot))
                                         && DBG_MG.getAndIncrement() < DBG_ON) {
                                     Long at = ICON_SYS_AT.get(v);
@@ -2156,13 +2174,18 @@ public class MainHook implements IXposedHookLoadPackage {
             // 「只显示上网卡」：先定谁要藏，再统一改可见性。
             // 藏掉之后必须自己补位 —— 这批图标是 left=0 + translationX 摆的，
             // 光设 GONE 系统不会把后面的图标挪过来，就会留一个空洞。
+            updateSwapPhases();
             boolean[] hideSim = new boolean[n];
             for (int i = 0; i < n; i++) {
                 View c = container.getChildAt(i);
                 if (c == null) {
                     continue;
                 }
-                hideSim[i] = shouldHideSim(c, slotOf(c), mobileViews);
+                String slot = slotOf(c);
+                // Compose 图标刚建出来时 slot 可能还读不到，类名兜底认一下，别漏掉
+                boolean mob = isMobileView(c.getClass().getName(), slot);
+                hideSim[i] = shouldHideSim(c, slot, mobileViews)
+                        || (hideMobileOnWifi && mobilePhase == 2 && mob);
             }
             // 补位要在改可见性之前算：宽度得先量到（藏完宽度就没了）
             computeCollapse(container, n, hideSim);
@@ -2186,6 +2209,15 @@ public class MainHook implements IXposedHookLoadPackage {
                 boolean isWifi = cn.contains("Wifi") || "wifi".equals(slot);
                 boolean isMobileIcon = isMobileSlot(slot) || "stacked_mobile".equals(slot)
                         || cn.contains("SingleBindableStatusBarComposeIconView");
+                // 「连 Wi-Fi 隐藏信号」：这两格由阶段机接管（占位 / 隐藏 / 显示）
+                if (isWifi || isMobileIcon) {
+                    if (isWifi) {
+                        WIFI_VIEWS.add(child);
+                    } else {
+                        MOBILE_VIEWS.add(child);
+                    }
+                    applySwap(child, isWifi, isMobileIcon, hideSim[i]);
+                }
                 float offset = offsetForView(child);
                 // 基线一律读「系统真值」（探针记的）。只有在系统还没写过这个 View 时才退化成
                 // 当 0 —— 绝不能拿当前 translationX 当基线：下拉动画期间系统每帧改值，
@@ -2304,7 +2336,13 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile long sSmpGen = 0L;
     private static final int[] SMP_PT = new int[2];
 
+    /** 采样探针只在排查时手动打开：它 30Hz 往 logcat 写一堆，会冲掉真正的日志、也占主线程。 */
+    private static final boolean DEBUG_SAMPLE = false;
+
     private static void startFlipSample() {
+        if (!DEBUG_SAMPLE) {
+            return;
+        }
         startSampleFor(3000);
     }
 
@@ -2635,6 +2673,641 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private static boolean isMobileSlot(String slot) {        return slot != null && slot.startsWith("mobile");
+    }
+
+    /** 移动信号图标的槽位（含合并态 stacked_mobile）。 */
+    private static boolean isMobileIconSlot(String slot) {
+        return isMobileSlot(slot) || "stacked_mobile".equals(slot);
+    }
+
+    /** 「连 Wi-Fi 隐藏信号」延迟时长：旧图标消失 → 等 0.5s → 新图标出现。 */
+    private static final long SWAP_DELAY_MS = 500L;
+    /** 0 = 不接管；1 = 占位（透明、保留格子，整排不动）；2 = 强制隐藏；3 = 强制显示。 */
+    private static volatile int wifiPhase = 0;
+    private static volatile int mobilePhase = 0;
+    /** 上一次的 Wi-Fi 连接状态（只看连接，不看图标可见性 —— 可见性已经被我们接管了）。 */
+    private static volatile boolean wifiLinkWasOn = false;
+    /** 是否已经按当前 Wi-Fi 状态摆好过一轮（冷启动第一趟直接落到稳态，不做 0.5s 空档）。 */
+    private static volatile boolean swapInited = false;
+    /** 延迟到期后要做的事：1 = 让 Wi-Fi 出现，2 = 让信号出现，0 = 没有待办。 */
+    private static volatile int swapTarget = 0;
+    private static volatile long swapDueAt = 0L;
+    /** 探针 / 布局两条路都往这里登记，ticker 直接按这份名单改可见性，不依赖 onLayout。 */
+    private static final java.util.Set<View> WIFI_VIEWS =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(
+                            new java.util.WeakHashMap<View, Boolean>()));
+    private static final java.util.Set<View> MOBILE_VIEWS =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(
+                            new java.util.WeakHashMap<View, Boolean>()));
+    private static volatile boolean tickerOn = false;
+    /** 透明度守卫拦下的次数（诊断用）。 */
+    private static volatile long visGuarded = 0L;
+    /** 绘制守卫拦下的次数（诊断用）。 */
+    private static volatile long drawnGuarded = 0L;
+    /** 绘制守卫的快速短路开关：只有真有一格处于「藏」的阶段时才需要逐帧判断。 */
+    private static volatile boolean drawGuardOn = false;
+    private static final View[] EMPTY_VIEWS = new View[0];
+    /** 面板展开进度（0 收起 / 1 全开）。动画过程中不写图标状态，避免和系统抢。 */
+    private static volatile float panelFrac = 0f;
+    /** 本次切换里已经补过可见性的 View（每格只补一次，避免稳态反复写）。 */
+    private static final java.util.Set<View> SWAP_SHOWN_ONCE =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(
+                            new java.util.WeakHashMap<View, Boolean>()));
+    /** 当前该藏的 View 的身份快照（每次阶段/名单变化时重建）。 */
+    private static volatile View[] HIDDEN_SNAPSHOT = EMPTY_VIEWS;
+    /** 用户自定义的左右边距/图标宽度是否动过这两格（动过就要额外防重叠）。 */
+    private static volatile boolean geoDirty = false;
+
+    /**
+     * 120ms 一跳的状态机心脏。
+     *
+     * 为什么必须要它：ColorOS 这批图标是靠 translationX 动画换位的，**容器根本不走 onLayout**，
+     * 所以挂在 onLayout / onViewAdded 上的 applyIcons 在开关 Wi‑Fi 时一次都不会被调用，
+     * 阶段机就永远停在第一阶段（占位空着、信号图标不动）—— 这就是「关掉 Wi‑Fi 后信号图标
+     * 半天不出来」「Wi‑Fi 不出现但有个空占位」的根因。
+     */
+    private static void ensureTicker() {
+        if (tickerOn) {
+            return;
+        }
+        tickerOn = true;
+        main().postDelayed(new Runnable() {
+            private int beat;
+
+            @Override
+            public void run() {
+                try {
+                    if (hideMobileOnWifi) {
+                        updateSwapPhases();
+                        refreshDrawGuard();
+                        // 面板正在展开/收起时先不动图标：系统每帧都在收放这排图标，
+                        // 这时去写必然打架（表现就是慢慢下滑时图标一闪一闪）。等它停稳
+                        // （进度到 0 或 1）再一次性写准。
+                        if (panelFrac <= 0.001f || panelFrac >= 0.999f) {
+                            applySwapToTracked();
+                        }
+                        if (++beat % 20 == 0) {
+                            log("swap tick link=" + (wifiLinkCached ? 1 : 0)
+                                    + " wifi=" + wifiPhase + " mobile=" + mobilePhase
+                                    + " target=" + swapTarget
+                                    + " views=" + WIFI_VIEWS.size() + "/" + MOBILE_VIEWS.size()
+                                    + " wm=" + (probeTrusted ? (probeEnabled ? "en" : "dis") : "NA")
+                                    + " cm=" + probeCm + " guard=" + visGuarded
+                                    + " draw=" + drawnGuarded);
+                            StringBuilder sb = new StringBuilder("MV");
+                            java.util.List<View> mv;
+                            synchronized (MOBILE_VIEWS) {
+                                mv = new ArrayList<>(MOBILE_VIEWS);
+                            }
+                            int cnt = 0;
+                            for (View v : mv) {
+                                if (cnt >= 4) {
+                                    break;
+                                }
+                                android.view.ViewParent vp = v.getParent();
+                                sb.append(" [").append(v.getClass().getSimpleName())
+                                        .append(" vis=").append(v.getVisibility())
+                                        .append(" a=").append(v.getAlpha())
+                                        .append(" att=").append(v.isAttachedToWindow())
+                                        .append(" p=").append(vp == null
+                                                ? "null" : vp.getClass().getSimpleName())
+                                        .append("]");
+                                cnt++;
+                            }
+                            log(sb.toString());
+                        }
+                    }
+                } catch (Throwable t) {
+                    log("swap tick failed: " + t);
+                }
+                main().postDelayed(this, 120L);
+            }
+        }, 200L);
+    }
+
+    /**
+     * 透明度守卫：系统在动画里每一帧都在写这一格的 alpha（要它渐显），我们 120ms 才补一刀，
+     * 中间那些帧就被系统抢回去画出来了 —— 慢慢下拉控制中心时，信号图标和 NFC 反复重叠、
+     * 一闪一闪就是这个原因。这里直接挂 View.setAlpha，被我们藏起来的那一格、且当前阶段
+     * 就是「藏」时，把参数改成 0：系统写多少次都画不出来，也不会像改可见性那样跟系统拉锯。
+     */
+    private static void hookAlphaGuard() {
+        try {
+            XposedBridge.hookAllMethods(android.view.View.class, "setAlpha",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            try {
+                                if (!hideMobileOnWifi || p.args == null || p.args.length < 1) {
+                                    return;
+                                }
+                                if (!(p.args[0] instanceof Float)) {
+                                    return;
+                                }
+                                if (((Float) p.args[0]).floatValue() <= 0.01f) {
+                                    return;
+                                }
+                                Object o = p.thisObject;
+                                if (!(o instanceof View)) {
+                                    return;
+                                }
+                                View v = (View) o;
+                                if (mobilePhase == 2 && MOBILE_VIEWS.contains(v)) {
+                                    p.args[0] = Float.valueOf(0f);
+                                    visGuarded++;
+                                } else if (wifiPhase == 2 && WIFI_VIEWS.contains(v)) {
+                                    p.args[0] = Float.valueOf(0f);
+                                    visGuarded++;
+                                }
+                            } catch (Throwable ignored) {
+                                // ignore
+                            }
+                        }
+                    });
+            log("alpha guard installed");
+        } catch (Throwable t) {
+            log("alpha guard failed: " + t);
+        }
+    }
+
+    /**
+     * 绘制守卫（最后一层）：当前阶段要求藏的那一格，直接在 View.draw 入口按掉。
+     *
+     * 前面两层都没法保证绝对干净：改可见性会被系统每帧写回，改 alpha 只在系统写的那一刻
+     * 生效、但位置仍旧由系统摆；而重叠恰恰是「位置是旧的、却又被画出来了」。这一层不看
+     * 位置、不看透明度、不看可见性 —— 只要阶段是「藏」，这个 View 一个像素都画不出去。
+     * 为了不拖慢整机，先用一个 volatile 布尔做快速短路，只有真有一格被藏时才做集合判断。
+     */
+    private static void hookDrawGuard() {
+        try {
+            XposedBridge.hookAllMethods(android.view.View.class, "draw",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam p) {
+                            if (!drawGuardOn) {
+                                return;
+                            }
+                            try {
+                                Object o = p.thisObject;
+                                if (!(o instanceof View)) {
+                                    return;
+                                }
+                                View v = (View) o;
+                                View[] arr = HIDDEN_SNAPSHOT;
+                                for (int i = 0; i < arr.length; i++) {
+                                    if (arr[i] == v) {
+                                        // draw 有两个重载：draw(Canvas) 是 void，
+                                        // draw(Canvas, ViewGroup, long) 返回 boolean。
+                                        // 后者如果把返回值置成 null，父类 drawChild 会
+                                        // 直接 NPE（ColorOS 那几个混淆的 draw 就是这么崩的，
+                                        // 一崩就是 SystemUI 无限重启）。布尔重载必须回 FALSE。
+                                        if (p.method != null
+                                                && ((java.lang.reflect.Method) p.method)
+                                                .getReturnType() == boolean.class) {
+                                            p.setResult(Boolean.FALSE);
+                                        } else {
+                                            p.setResult(null);
+                                        }
+                                        drawnGuarded++;
+                                        return;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                                // ignore
+                            }
+                        }
+                    });
+            log("draw guard installed");
+        } catch (Throwable t) {
+            log("draw guard failed: " + t);
+        }
+    }
+
+    private static void refreshDrawGuard() {
+        boolean on = hideMobileOnWifi && (mobilePhase == 2 || wifiPhase == 2);
+        drawGuardOn = on;
+        if (!on) {
+            HIDDEN_SNAPSHOT = EMPTY_VIEWS;
+            return;
+        }
+        // 把「当前该藏起来的那些 View」摊成一个定长数组，绘制入口只做几次 == 比较，
+        // 不做集合查询 —— 这个是每帧每个 View 都会走的热路径。
+        java.util.List<View> tmp = new ArrayList<>(4);
+        if (mobilePhase == 2) {
+            synchronized (MOBILE_VIEWS) {
+                tmp.addAll(MOBILE_VIEWS);
+            }
+        }
+        if (wifiPhase == 2) {
+            synchronized (WIFI_VIEWS) {
+                tmp.addAll(WIFI_VIEWS);
+            }
+        }
+        HIDDEN_SNAPSHOT = tmp.isEmpty() ? EMPTY_VIEWS : tmp.toArray(new View[0]);
+    }
+
+    private static void applySwapToTracked() {
+        java.util.List<View> ws;
+        synchronized (WIFI_VIEWS) {
+            ws = new ArrayList<>(WIFI_VIEWS);
+        }
+        for (View v : ws) {
+            applySwap(v, true, false, false);
+        }
+        java.util.List<View> ms;
+        synchronized (MOBILE_VIEWS) {
+            ms = new ArrayList<>(MOBILE_VIEWS);
+        }
+        for (View v : ms) {
+            applySwap(v, false, true, false);
+        }
+    }
+
+    /** 「有没有卡可以显示信号」的缓存（无卡 / 飞行模式时不要把信号图标翻出来）。 */
+    private static volatile boolean mobileAvailCached = true;
+    private static volatile long mobileAvailAt = 0L;
+    /** 被我们改过可见性的 View，开关关掉时统一还原。 */
+    private static final java.util.Set<View> SWAP_TOUCHED =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(
+                            new java.util.WeakHashMap<View, Boolean>()));
+    /** 诊断用：这段 Wi‑Fi 连接判定到底走的是哪条路。 */
+    private static volatile boolean probeTrusted = false;
+    private static volatile boolean probeEnabled = false;
+    private static volatile int probeCm = 0;
+    private static volatile boolean wifiLinkCached = false;
+    private static volatile long wifiLinkAt = 0L;
+    /** 断开方向迟滞用：从什么时候开始读不到 Wi‑Fi 连接（0 = 当前读到的是连着的）。 */
+    private static volatile long wifiOffSince = 0L;
+
+    /**
+     * 阶段机：Wi‑Fi 连接状态一变，先让「该消失的那个」瞬间消失（保留格子，整排不重排），
+     * 0.5s 后再让另一个瞬间出现。只有「连 Wi-Fi 隐藏信号」打开时才接管这两个图标，
+     * 关掉就把可见性还给系统。
+     */
+    private static void updateSwapPhases() {
+        if (!hideMobileOnWifi) {
+            if (wifiPhase != 0 || mobilePhase != 0 || swapTarget != 0) {
+                wifiPhase = 0;
+                mobilePhase = 0;
+                swapTarget = 0;
+                swapInited = false;
+                restoreSwapTouched();
+            }
+            return;
+        }
+        boolean linkOn = wifiLinkOn();
+        long now = System.currentTimeMillis();
+        if (!swapInited) {
+            // 冷启动 / 刚打开开关：直接落到稳态，不走那 0.5s 空档
+            swapInited = true;
+            wifiLinkWasOn = linkOn;
+            swapTarget = 0;
+            wifiPhase = linkOn ? 3 : 2;
+            mobilePhase = linkOn ? 2 : 3;
+            log("swap: init link=" + linkOn + " -> wifi=" + wifiPhase
+                    + " mobile=" + mobilePhase);
+            main().post(new Runnable() {
+                @Override
+                public void run() {
+                    applySwapNow();
+                }
+            });
+            return;
+        }
+        if (linkOn != wifiLinkWasOn) {
+            wifiLinkWasOn = linkOn;
+            // 第一阶段：立刻收起一个、另一个先占位（透明），整排宽度不变
+            wifiPhase = 1;
+            mobilePhase = 2;
+            swapDueAt = now + SWAP_DELAY_MS;
+            swapTarget = linkOn ? 1 : 2;
+            log("swap: link=" + linkOn + " -> phase1 (due in " + SWAP_DELAY_MS + "ms)");
+            scheduleSwap();
+            // 这一趟可能只走到了「不含这两格」的容器（锁屏 / 别的副本），
+            // 直接把当前阶段推给所有已知容器，别等各自的下一次 onLayout
+            main().post(new Runnable() {
+                @Override
+                public void run() {
+                    applySwapNow();
+                }
+            });
+            return;
+        }
+        if (swapTarget != 0 && now >= swapDueAt) {
+            applySwapTarget();
+        }
+    }
+
+    private static void scheduleSwap() {
+        final long due = swapDueAt;
+        Runnable second = new Runnable() {
+            @Override
+            public void run() {
+                // 这中间又翻了一次状态：这次的延迟作废
+                if (swapTarget == 0 || swapDueAt != due) {
+                    return;
+                }
+                if (System.currentTimeMillis() < due) {
+                    return;
+                }
+                applySwapTarget();
+            }
+        };
+        main().postDelayed(second, SWAP_DELAY_MS + 30L);
+        // 兜底：万一那次延迟没落地（主线程被占住 / 被别的布局吞掉），1.5s 后再补一次
+        main().postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (swapTarget == 0 || swapDueAt != due) {
+                    return;
+                }
+                log("swap: watchdog fire (target=" + swapTarget + ")");
+                applySwapTarget();
+            }
+        }, SWAP_DELAY_MS + 1500L);
+    }
+
+    /** 第二阶段：新图标瞬间出现，同时撤掉另一个的占位。 */
+    private static void applySwapTarget() {
+        int target = swapTarget;
+        swapTarget = 0;
+        if (target == 1) {
+            wifiPhase = 3;
+            mobilePhase = 2;
+        } else if (target == 2) {
+            wifiPhase = 2;
+            mobilePhase = 3;
+        }
+        // 每次切换清一次「这次已经补过可见性」的名单：系统在 Wi‑Fi 连着时会把信号那一格
+        // 留在 GONE，关掉 Wi‑Fi 后没人翻回来，收起状态栏就一直空着。但一个 View 只补一次，
+        // 绝不在稳态里每 120ms 反复写（那就会变成上下滑动时图标一闪一闪）。
+        SWAP_SHOWN_ONCE.clear();
+        log("swap: target=" + target + " wifi=" + wifiPhase + " mobile=" + mobilePhase);
+        applySwapNow();
+    }
+
+    /**
+     * 立刻把当前阶段推给所有已知容器里的 Wi‑Fi / 移动信号图标，并让它们重排一次。
+     * 光靠各自 onLayout 的话，某些容器（锁屏那份、Compose 新建的那批）可能半天不走一趟，
+     * 表现就是「占位一直空着、信号图标还在，过一会儿才换」。
+     */
+    private static void applySwapNow() {
+        java.util.List<ViewGroup> groups = aliveContainers();
+        for (ViewGroup g : groups) {
+            try {
+                if (g == null) {
+                    continue;
+                }
+                int n = g.getChildCount();
+                for (int i = 0; i < n; i++) {
+                    View c = g.getChildAt(i);
+                    if (c == null) {
+                        continue;
+                    }
+                    String cn = c.getClass().getName();
+                    String slot = slotOf(c);
+                    boolean isWifi = isWifiView(cn, slot);
+                    boolean isMobile = isMobileView(cn, slot);
+                    if (!isWifi && !isMobile) {
+                        continue;
+                    }
+                    applySwap(c, isWifi, isMobile, false);
+                }
+                g.requestLayout();
+            } catch (Throwable ignored) {
+                // ignore
+            }
+        }
+    }
+
+    /** 按阶段写这一格的可见性 / alpha。 */
+    private static void applySwap(View v, boolean isWifi, boolean isMobile, boolean hideBySim) {
+        if (v == null || (!isWifi && !isMobile)) {
+            return;
+        }
+        int ph = isWifi ? wifiPhase : mobilePhase;
+        if (ph == 0) {
+            return;
+        }
+        // 「只显示上网卡」要求藏掉的，别被我们翻出来
+        if (isMobile && hideBySim && ph != 2) {
+            return;
+        }
+        // 无卡 / 飞行模式时不要硬造一个空信号图标
+        if (isMobile && ph == 3 && !mobileIconAvailable()) {
+            return;
+        }
+        try {
+            if (ph == 2) {
+                // 藏掉这一格时**不能用 GONE**：GONE 会让整排图标重排、NFC 和电池一起平移
+                // 去补这个空当；等 Wi‑Fi 关掉、信号图标再翻出来时容器还没重新布局，它会按
+                // 旧的 translationX 画在原地，正好压在已经移过来的 NFC 上——就是重叠。
+                // 所以保留格子、只把 alpha 压到 0：谁都不动，也就永远不会压在一起。
+                // 占位不动、只压 alpha（不是 GONE，也不是 INVISIBLE）：
+                // GONE 会让整排重排，信号图标回来时按旧坐标画，压在已移过来的 NFC 上；
+                // INVISIBLE 会被系统每帧重新写回 VISIBLE（实测 200+ 次/秒），跟它抢可见性
+                // 既闪又耗电。VISIBLE + alpha 0 不参与重排，再由 alpha 守卫按死透明度。
+                SWAP_TOUCHED.add(v);
+                // 保留格子但不可见：VISIBLE 保证这格在布局里占位（不会被别的图标挪过来），
+                // alpha 0 + 绘制守卫保证一个像素都不落。
+                if (v.getVisibility() != View.VISIBLE) {
+                    forceVisible(v);
+                }
+                if (Math.abs(v.getAlpha()) > 0.01f) {
+                    v.setAlpha(0f);
+                }
+                return;
+            }
+            SWAP_TOUCHED.add(v);
+            if (v.getVisibility() != View.VISIBLE) {
+                // 系统会把这一格置成 GONE（实测 vis=8），得翻回来才看得见；翻回来之后
+                // 补一次布局，让容器按「这一格存在」重算整排坐标，避免压在 NFC 上。
+                forceVisible(v);
+            }
+            float want = ph == 1 ? 0f : 1f;
+            if (Math.abs(v.getAlpha() - want) > 0.01f) {
+                v.setAlpha(want);
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
+    /** 把一格从 GONE 翻回来，并让父容器按新集合重排一次（只在可见性真的变化时做）。 */
+    private static void forceVisible(View v) {
+        try {
+            v.setVisibility(View.VISIBLE);
+            android.view.ViewParent vp = v.getParent();
+            if (vp instanceof View) {
+                ((View) vp).requestLayout();
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
+    /**
+     * 现在到底该不该显示信号图标：没卡 / 飞行模式时不该。
+     *
+     * 以前是记「系统曾经把这个图标显示出来过」，但我们自己翻出来的图标下一趟就会被记进去，
+     * 判据被污染；反过来冷启动时一次都没见过，就永远不放行 —— 表现就是关掉 Wi‑Fi 后
+     * 信号图标迟迟不出现。改成直接问系统有没有卡。
+     */
+    private static boolean mobileIconAvailable() {
+        long now = System.currentTimeMillis();
+        if (now - mobileAvailAt < 2000L) {
+            return mobileAvailCached;
+        }
+        boolean ok = true;
+        try {
+            android.content.Context ctx = sCtx;
+            if (ctx != null) {
+                if (android.provider.Settings.Global.getInt(ctx.getContentResolver(),
+                        android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) == 1) {
+                    ok = false;
+                } else {
+                    android.telephony.TelephonyManager tm =
+                            (android.telephony.TelephonyManager) ctx.getSystemService(
+                                    android.content.Context.TELEPHONY_SERVICE);
+                    if (tm != null) {
+                        int count = 1;
+                        try {
+                            count = tm.getActiveModemCount();
+                        } catch (Throwable t) {
+                            count = tm.getPhoneCount();
+                        }
+                        ok = false;
+                        for (int i = 0; i < count; i++) {
+                            if (tm.getSimState(i)
+                                    == android.telephony.TelephonyManager.SIM_STATE_READY) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ok = true;
+        }
+        mobileAvailCached = ok;
+        mobileAvailAt = now;
+        return ok;
+    }
+
+    /** 开关关掉时把动过的格子还原，剩下的交给系统。 */
+    private static void restoreSwapTouched() {
+        java.util.List<View> views;
+        synchronized (SWAP_TOUCHED) {
+            views = new ArrayList<>(SWAP_TOUCHED);
+        }
+        for (View v : views) {
+            try {
+                if (v == null) {
+                    continue;
+                }
+                if (v.getVisibility() != View.VISIBLE) {
+                    v.setVisibility(View.VISIBLE);
+                }
+                if (Math.abs(v.getAlpha() - 1f) > 0.01f) {
+                    v.setAlpha(1f);
+                }
+            } catch (Throwable ignored) {
+                // ignore
+            }
+        }
+        SWAP_TOUCHED.clear();
+    }
+
+    /**
+     * Wi‑Fi 是不是「已经连上」。
+     *
+     * 不能用 getActiveNetwork 判：ColorOS 在**关联成功**的那一刻就点亮 Wi‑Fi 图标，而
+     * 默认网络要等 DHCP/验证完成，中间能差 1~2 秒。以前拿默认网络判，会在这一段把
+     * 「Wi‑Fi 已连上」误判成「没连」，于是把 Wi‑Fi 图标打成透明占位、信号图标却翻出来，
+     * 要等网络真激活后才纠正过来 —— 这就是「Wi‑Fi 不出来、信号还在，过一会儿才换」。
+     *
+     * 现在先看关联状态（SupplicantState=COMPLETED / networkId 有效），拿不到权限再退回
+     * 网络列表里有没有 Wi‑Fi 传输；断开方向加 300ms 迟滞，避免关联/断开的抖动。
+     */
+    private static boolean wifiLinkOn() {
+        long now = System.currentTimeMillis();
+        if (now - wifiLinkAt < 250L) {
+            return wifiLinkCached;
+        }
+        boolean raw = false;
+        probeTrusted = false;
+        probeEnabled = false;
+        probeCm = 0;
+        // WifiManager 能读就以它为准：getAllNetworks 在 Wi‑Fi 关掉后还会残留一张
+        // 传输为 WIFI 的网络（p2p / 正在拆除的实例），只看它会一直判成「连着」
+        boolean trusted = false;
+        try {
+            android.content.Context ctx = sCtx;
+            if (ctx != null) {
+                try {
+                    android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager)
+                            ctx.getSystemService(android.content.Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        trusted = true;
+                        probeTrusted = true;
+                        probeEnabled = wm.isWifiEnabled();
+                        if (probeEnabled) {
+                            android.net.wifi.WifiInfo wi = wm.getConnectionInfo();
+                            if (wi != null) {
+                                android.net.wifi.SupplicantState st = wi.getSupplicantState();
+                                raw = st == android.net.wifi.SupplicantState.COMPLETED
+                                        || (wi.getNetworkId() != -1
+                                        && st != android.net.wifi.SupplicantState.DISCONNECTED);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // 没有 ACCESS_WIFI_STATE 之类的权限：走下面的兜底
+                    trusted = false;
+                }
+                if (!raw && !trusted) {
+                    android.net.ConnectivityManager cm =
+                            (android.net.ConnectivityManager) ctx.getSystemService(
+                                    android.content.Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        // 任何一张 Wi-Fi 传输的网络都算（关联上就有了，不等它变成默认网络）
+                        for (android.net.Network n : cm.getAllNetworks()) {
+                            android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                            if (nc != null && nc.hasTransport(
+                                    android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                                probeCm++;
+                            }
+                        }
+                        raw = probeCm > 0;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+        boolean on = raw;
+        if (!raw && wifiLinkCached) {
+            // 断开方向迟滞：连续 150ms 都读不到才算真断，避免刚连上时来回抖
+            if (wifiOffSince == 0L) {
+                wifiOffSince = now;
+            }
+            if (now - wifiOffSince < 150L) {
+                on = true;
+            }
+        }
+        // 只有「确实读到连着」才清零计时起点。以前这里写的是 if (on)，而 on 在迟滞期间
+        // 本身就是 true，于是每跳都把起点重置成 now，300ms 永远走不完，link 卡死在 1。
+        if (raw) {
+            wifiOffSince = 0L;
+        }
+        wifiLinkCached = on;
+        wifiLinkAt = now;
+        return on;
     }
 
     /** slot -> subId。AOSP 约定：默认数据卡那一格就叫 "mobile"，其余是 "mobile" + subId。 */
@@ -3739,7 +4412,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     .append(batteryIconLTenth).append('|')
                     .append(wifiNudgeTenth).append('|')
                     .append(mobileNudgeTenth).append('|')
-                    .append(mobileLPadTenth);
+                    .append(mobileLPadTenth).append('|')
+                    .append(hideMobileOnWifi ? 1 : 0);
             java.io.FileOutputStream o =
                     new java.io.FileOutputStream(new java.io.File(d, "conf.txt"));
             try {
@@ -3823,6 +4497,9 @@ public class MainHook implements IXposedHookLoadPackage {
             }
             if (i < a.length) {
                 mobileLPadTenth = Integer.parseInt(a[i++]);
+            }
+            if (i < a.length) {
+                hideMobileOnWifi = "1".equals(a[i++]);
             }
             log("config from local cache: pack=" + packOn + " ver=" + iconVer
                     + " debug=" + debugOverlay);
@@ -4737,6 +5414,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 marginTenth = intent.getIntExtra(Config.KEY_MARGIN, marginTenth);
                 marginRTenth = intent.getIntExtra(Config.KEY_MARGIN_R, marginRTenth);
                 dataSimOnly = intent.getBooleanExtra(Config.KEY_DATA_SIM_ONLY, dataSimOnly);
+                hideMobileOnWifi = intent.getBooleanExtra(
+                        Config.KEY_HIDE_MOBILE_ON_WIFI, hideMobileOnWifi);
                 int oldSimStyle = simStyle;
                 simStyle = intent.getIntExtra(Config.KEY_SIM_STYLE, simStyle);
                 if (simStyle != oldSimStyle || dataSimOnly) {
@@ -4780,6 +5459,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 log("registerReceiver failed: " + t2);
             }
         }
+        // 系统每一帧都会重写透明度，必须在它写的那一刻按住
+        hookAlphaGuard();
+        // 兜底：藏起来的那一格一个像素都不许画
+        hookDrawGuard();
+        // 阶段机不靠布局驱动（ColorOS 换位只动 translationX，容器不走 onLayout）
+        ensureTicker();
     }
 
     private static void loadConfigAsync() {
@@ -4854,6 +5539,9 @@ public class MainHook implements IXposedHookLoadPackage {
                             }
                             if (c.getColumnCount() > 38) {
                                 mobileLPadTenth = c.getInt(38);
+                            }
+                            if (c.getColumnCount() > 39) {
+                                hideMobileOnWifi = c.getInt(39) == 1;
                             }
                         }
                         c.close();
